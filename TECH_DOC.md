@@ -69,9 +69,9 @@
 | 字段 | 含义 | 来源 |
 |------|------|------|
 | name | 场地类型 | 下拉选择（预置∪历史，可新增） |
-| people / attend / orgCount | 报名 / 实到 / 组织者参与人数 | 手填 |
+| **tickets[]** | **票种行数组**（v3 核心变化）：每项 `{name(票种名,如男票/女票/男票·早鸟), price(实收单价=实际到账金额，已扣平台抽成), count(人数)}`；票种可新增记住（bm_ticket_types），单价按票种记住（bm_ticket_prices） | 每组默认四行：男票/女票/男票·早鸟/女票·早鸟（已存票种列表缺项时启动自动补齐），可再加任意票种行；只有人数>0 的票种行参与计算、展示与导出（早鸟谁享受由报名平台定，手填人数） |
+| attend / orgCount | 实到总人数 / 组织者参与人数 | 手填（people=Σ票种人数，自动） |
 | venueCost | 场地费（付给球馆的成本） | 手填 |
-| price | 人均报名费 | 手填 |
 | **balls[]** | **球种行数组**（v2 核心变化）：每项 `{ballType, ballUsed(消耗), extraBalls(额外加球个), ballPrice(定价), ballUnit(成本)}` | 球种类下拉+定价可改（按品牌记住）、消耗/加球手填、成本自动 |
 | ballCost / ballRevenue / ballProfit / ballPricePerPerson / orgCost / groupCost / groupIncome / groupProfit / perPerson | 派生值 | calcGroupCore 计算 |
 
@@ -91,12 +91,18 @@
 球成本   ballCost    = Σ balls[].ballUsed × ballUnit
 球费收入 ballRevenue = Σ (ballUsed + extraBalls) × ballPrice
 球费利润 ballProfit  = Σ [ballUsed×(ballPrice−ballUnit) + extraBalls×ballPrice]
+报名费实收 regGross = Σ tickets[].price × count     ← 单价=实际到账金额（平台抽成由用户填前自行扣除，系统不再算手续费）
+报名人数 people     = Σ tickets[].count
+票均价   ticketAvg  = regGross ÷ people
 人均球费补收 bpp     = ballRevenue ÷ attend
-组织者成本 orgCost   = orgCount × (price + bpp)     // 组织者打球免收，免收部分计入成本
+组织者免收 orgPrice  = 已售票种（人数>0）中优先「男票」→ 名字含"男"的票种 → 已售最高票价（未填人数的空票种行不参与，避免纯女生组误用男票记忆价）
+组织者成本 orgCost   = orgCount × (orgPrice + bpp)   // 组织者打球免收，免收部分计入成本
 分组成本 groupCost   = ballCost + venueCost + orgCost
-分组收入 groupIncome = price×people + ballRevenue
-人均应付 perPerson   = price + bpp
+分组收入 groupIncome = regGross + ballRevenue
+票均应付 perPerson   = ticketAvg + bpp
 ```
+
+**旧数据（v3 之前每组的单一 price+people）**：`normGroups` 自动映射为一行「通用票」(price=原人均价, count=原人数)，与旧公式逐项等价、金额不变（按 2026-10-25 导出表重建 7 场 18 组回归零差异；逐场编辑重存、全部重算、拆成男女票均不变）。编辑旧记录时显示这一行通用票，可改成男票/女票并拆分人数（合计=原人数则收入不变）。注意：旧记录的票价是平台抽成前的原价，与 v3「实收金额」口径不同，需更准时由用户逐场改票价，系统不做批量换算。Tab3 的「🔄 重算全部盈亏」把旧结构固化为 tickets 并重算派生金额（录入数据不动；旧挂场回收自动迁移为独立记录；重算前自动备份）。
 
 整场：`totalIncome = ΣgroupIncome`（v2 不含回收）；`profit = totalIncome − totalCost`。
 **回收**：独立记录，`recycleIncomeTotal() = Σbm_recycles.income`；`legacyRecycleIncome() = Σ旧场次遗留recycleIncome`；`allRecycleIncome() = 两者之和`（Tab0/Tab3 回收卡显示值）。
@@ -119,7 +125,7 @@
 | `getBallPrice(brand)` | 品牌定价（bm_ball_prices，未配置回退成本） |
 | `getCourtTypeNames` / `getChannelNames` / `getBallBrandNames` | 各下拉选项 = 预置 ∪ 历史记录（brands 含场次用过的球种） |
 | `onCourtTypeChange` / `onListChange` + `courtTypeModal` / `listModal` | 场地类型/渠道/品牌的新增弹窗 |
-| `copyLastGame()` | 复制上场配置（结构含球种行保留、数值清零） |
+| `copyLastGame()` | 复制上场：把最近一场的全部分组原样带入表单（场地类型/票种及人数价格/实到/组织者/场地费/球种行），日期改为今天；需核对修改后保存 |
 | `makeBackup / restoreBackup / openBackupModal` | 回档系统：拉取/导入/清空前自动备份；恢复需二次点击确认，回档前也自动备份 |
 | `saveRecycle / editRecycle / delRecycle` | 独立回收记录管理 |
 | `showToast(msg,undoFn)` / `runUndo()` | 底部 toast；删除撤销（6 秒） |
@@ -131,16 +137,17 @@
 
 ## 7. Excel 导入导出格式（v2）
 
-导出 5 个 Sheet：**单场打球收支表 / 羽毛球库存台账 / 资金支出账单 / 旧球回收记录 / 全局资金汇总表**。
+导出 6 个 Sheet：**单场打球收支表 / 羽毛球库存台账 / 资金支出账单 / 旧球回收记录 / 报名票种表 / 全局资金汇总表**。
 
-单场表 27 列，**每个球种一行**；分组级字段（4-10、17-19 列）仅每组首行填，场次级字段（1-3、20-25 列）仅每场首行填，空值写空字符串：
+单场表 27 列，**每个球种一行**；分组级字段（4-10、17-19 列）仅每组首行填，场次级字段（1-3、20-25 列）仅每场首行填，空值写空字符串（第 5 列报名人数=Σ票种、第 8 列=票均报名费）：
 ```
 1 场次日期 | 2 订场平台 | 3 场地时长 | 4 场地类型 | 5 报名人数 | 6 组织者参与 | 7 实到人数
-| 8 人均报名费 | 9 人均球费补收 | 10 场地费 | 11 球消耗 | 12 额外加球(个) | 13 球种类
+| 8 票均报名费 | 9 人均球费补收 | 10 场地费 | 11 球消耗 | 12 额外加球(个) | 13 球种类
 | 14 球定价(元/个) | 15 球成本 | 16 球费小计 | 17 分组成本 | 18 分组收入 | 19 分组盈亏
 | 20 旧球回收个数 | 21 回收单价 | 22 旧球回收收入 | 23 整场总成本 | 24 整场总收入 | 25 整场盈亏
 | 26 球成本单价(元) | 27 记录ID
 ```
+**报名票种表**（v3 新增）：`[场次日期, 分组序号(组内1起), 票种, 实收单价(元), 人数, 小计(元), 记录ID(场次)]`，导入时按 记录ID+分组序号 挂回对应分组；旧文件无此表时，分组自动兜底为一行「通用票」（单价取第 8 列、人数取第 5 列）；只导出人数>0 的票种行。
 其他表末列均为「记录ID」。导入规则：
 - **分组识别**：第 4 列（场地类型）非空 = 新分组开始；第 4 列空但 13/11/12 列有值 = 上一分组的追加球种行
 - **去重**（追加模式）：文件带记录ID（第 27/8/7/6 列）时**只按 ID 去重**；若 ID 相同但内容不同（ID 生成器历史碰撞）→ 视为不同记录自动换新 ID 入库，不丢数据；无 ID（旧文件）退回 启发式（日期+金额+品牌/分组数）
